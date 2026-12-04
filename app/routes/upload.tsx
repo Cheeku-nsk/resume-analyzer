@@ -1,5 +1,4 @@
 import { useState, type SubmitEvent } from "react";
-import { resume } from "react-dom/server";
 import { useNavigate } from "react-router";
 import FileUploader from "~/components/FileUploader";
 import Navbar from "~/components/Navbar";
@@ -9,8 +8,8 @@ import { generateUUID } from "~/lib/utils";
 import { prepareInstructions } from "../../constants";
 
 const Upload = () => {
-  const {fs, auth, isLoading, ai, kv} = usePuterStore();  
-  const navigte  = useNavigate()
+  const {fs, ai, kv} = usePuterStore();
+  const navigate = useNavigate();
   const [isProcessing, setIsProcessing] = useState(false);
   const [statusText, setStatusText] = useState('');
   const [file, setFile] = useState<File | null>(null)
@@ -19,61 +18,91 @@ const Upload = () => {
     setFile(file);
   }
 
-  const handleAnalyze = async({companyName, jobTitle, jobDescription, file}: {companyName:string,jobTitle: string, jobDescription:string, file:File }) => {
+  const handleAnalyze = async ({
+    companyName,
+    jobTitle,
+    jobDescription,
+    file,
+  }: {
+    companyName: string;
+    jobTitle: string;
+    jobDescription: string;
+    file: File;
+  }) => {
     setIsProcessing(true);
-    setStatusText('Uploading the file...');
-    const uploadedFile = await fs.upload([file]);
+    setStatusText("Uploading the file...");
 
-    if(!uploadedFile){
-        return setStatusText('Error: Failed to upload file');
-    }
+    try {
+      const uploadedFile = await fs.upload([file]);
+      if (!uploadedFile) throw new Error("Failed to upload the resume PDF");
 
-    setStatusText('Converting into image...');
-    const imageFile = await convertPdfToImage(file);
+      setStatusText("Converting into image...");
+      const imageFile = await convertPdfToImage(file);
+      if (!imageFile.file) {
+        throw new Error(
+          `Failed to convert PDF to image${imageFile.error ? `: ${imageFile.error}` : ""}`
+        );
+      }
 
-    if(!imageFile.file) {
-        return setStatusText(`Error: Failed to convert PDF to Image${imageFile.error ? ` - ${imageFile.error}` : ''}`);
-    }
+      setStatusText("Uploading the image...");
+      const uploadedImage = await fs.upload([imageFile.file]);
+      if (!uploadedImage) throw new Error("Failed to upload the resume image");
 
-    setStatusText('Uploading the image...')
-    const uploadedImage = await fs.upload([imageFile.file])
-    if(!uploadedImage){
-        return setStatusText('Error: Failed to upload image');
-    }
-    
-    setStatusText('Preparing data ...');
-
-    const uuid = generateUUID();
-    const data = {
+      const uuid = generateUUID();
+      const data = {
         id: uuid,
         resumePath: uploadedFile.path,
         imagePath: uploadedImage.path,
-        companyName, jobTitle, jobDescription,
-        feedback: '',
-    }
+        companyName,
+        jobTitle,
+        jobDescription,
+        feedback: null as Feedback | null,
+      };
 
-    await kv.set(`resume:${uuid}`, JSON.stringify(data));
-    setStatusText('Analyzing...');
+      setStatusText("Preparing data...");
+      const initialSaveSucceeded = await kv.set(
+        `resume:${uuid}`,
+        JSON.stringify(data)
+      );
+      if (!initialSaveSucceeded) {
+        throw new Error("Failed to save the uploaded resume data");
+      }
 
-    const feedback = await ai.feedback(
+      setStatusText("Analyzing...");
+      const analysis = await ai.feedback(
         uploadedFile.path,
-        prepareInstructions ({jobTitle, jobDescription})
-    )
+        prepareInstructions({ jobTitle, jobDescription })
+      );
+      if (!analysis) throw new Error("Failed to analyze the resume");
 
-    if(!feedback) return setStatusText('Error: Failed to analyze resume.');
+      const content = analysis.message.content;
+      const feedbackText =
+        typeof content === "string" ? content : content[0]?.text;
+      if (!feedbackText) {
+        throw new Error("The AI returned empty resume feedback");
+      }
 
-    const feedbackText = typeof feedback.message.content === 'string' 
-        ? feedback.message.content
-        : feedback.message.content[0].text;
+      data.feedback = JSON.parse(feedbackText) as Feedback;
+      const finalSaveSucceeded = await kv.set(
+        `resume:${uuid}`,
+        JSON.stringify(data)
+      );
+      if (!finalSaveSucceeded) {
+        throw new Error("Failed to save the resume analysis");
+      }
 
-    data.feedback = JSON.parse(feedbackText);
-    // console.log("RAW AI RESPONSE:", feedbackText);
-    await kv.set(`resume:${uuid}`, JSON.stringify(data));
-
-    setStatusText('Analysis complete, redirecting...');
-    console.log(data);
-
-}
+      setStatusText("Analysis complete, redirecting...");
+      navigate(`/resume/${uuid}`);
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : typeof error === "string"
+            ? error
+            : "An unexpected error occurred during resume analysis";
+      setStatusText(`Error: ${message}`);
+    }
+  };
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
